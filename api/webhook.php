@@ -1,14 +1,17 @@
 <?php
 /**
  * Telegram Webhook — Facebook + Instagram Video Downloader
- * Env vars required: BOT_TOKEN
+ * Env var required: BOT_TOKEN
  */
 
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
 @set_time_limit(60);
 
-$botToken = getenv('BOT_TOKEN') ?: '';
+$botToken = getenv('BOT_TOKEN');
+if (!$botToken) {
+    $botToken = $_ENV['BOT_TOKEN'] ?? $_SERVER['BOT_TOKEN'] ?? '';
+}
 if ($botToken === '') {
     http_response_code(500);
     echo 'BOT_TOKEN missing';
@@ -62,6 +65,7 @@ function httpGetJson(string $url, int $timeout = 45): ?array {
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT        => $timeout,
         CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_SSL_VERIFYPEER => true,
     ]);
     $res = curl_exec($ch);
     curl_close($ch);
@@ -126,13 +130,23 @@ if (!$isFb && !$isIg) {
     exit;
 }
 
-// Send "processing" message
+// Send "processing"
 $procId = sendMessage($botToken, $chatId, '⏳ Downloading...', $msgId);
 
-// Build self URL
-$proto   = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-$hostHdr = (string)($_SERVER['HTTP_HOST'] ?? getenv('VERCEL_URL') ?: '');
+// ---------- Build self base URL (Vercel-safe) ----------
+$proto = 'https';
+if (!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])) {
+    $proto = strtolower((string)$_SERVER['HTTP_X_FORWARDED_PROTO']);
+} elseif (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off' && $_SERVER['HTTPS'] !== '') {
+    $proto = 'https';
+}
+
+$hostHdr = (string)($_SERVER['HTTP_HOST'] ?? '');
+if ($hostHdr === '') {
+    $hostHdr = (string)(getenv('VERCEL_URL') ?: ($_ENV['VERCEL_URL'] ?? ''));
+}
 $baseUrl = $hostHdr !== '' ? "$proto://$hostHdr" : '';
+
 if ($baseUrl === '') {
     editMessage($botToken, $chatId, $procId, '❌ Deployment URL unknown.');
     http_response_code(200);
@@ -147,15 +161,15 @@ $errorMsg   = '';
 if ($isFb) {
     $json = httpGetJson($baseUrl . '/api/fb-vdo_dwn.php?fb=' . urlencode($url), 45);
     if (!is_array($json)) {
-        $errorMsg = 'Downloader timeout (video may be too slow to fetch).';
+        $errorMsg = 'Downloader timeout.';
     } elseif (($json['status'] ?? '') !== 'ok') {
         $errorMsg = (string)($json['message'] ?? 'Download failed.');
     } else {
         $links = $json['links'] ?? [];
-        $mediaUrl = (string)($links['best'] ?? $links['hd'] ?? $links['sd'] ?? '');
+        $mediaUrl   = (string)($links['best'] ?? $links['hd'] ?? $links['sd'] ?? '');
         $mediaTitle = (string)($json['title'] ?? 'Facebook video');
         if ($mediaUrl === '') {
-            $errorMsg = 'No direct link — this video may need rendering (not supported here).';
+            $errorMsg = 'No direct link (video may need rendering).';
         }
     }
 } else {
@@ -180,7 +194,7 @@ if ($mediaUrl === '') {
     exit;
 }
 
-// Send video via URL
+// Send video
 $res = sendVideo($botToken, $chatId, $mediaUrl, $mediaTitle, $msgId);
 
 if (!empty($res['ok'])) {
@@ -190,7 +204,7 @@ if (!empty($res['ok'])) {
     ]);
 } else {
     editMessage($botToken, $chatId, $procId,
-        '❌ Failed to send video: ' . ($res['description'] ?? 'unknown'));
+        '❌ Failed to send: ' . ($res['description'] ?? 'unknown'));
 }
 
 http_response_code(200);
