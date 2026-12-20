@@ -1,17 +1,23 @@
 <?php
 /**
- * Telegram Webhook — Facebook & Instagram Video Downloader (Clean UI)
- * Env var required: BOT_TOKEN
+ * Telegram Webhook — Facebook & Instagram Video Downloader
+ * Auto-forward to channel + Clean UI
+ * Env vars: BOT_TOKEN, TARGET_CHANNEL
  */
 
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
 @set_time_limit(60);
 
-$botToken = getenv('BOT_TOKEN');
-if (!$botToken) {
-    $botToken = $_ENV['BOT_TOKEN'] ?? $_SERVER['BOT_TOKEN'] ?? '';
+function envVal(string $k): string {
+    $v = getenv($k);
+    if (is_string($v) && $v !== '') return $v;
+    if (isset($_ENV[$k]) && is_string($_ENV[$k])) return $_ENV[$k];
+    if (isset($_SERVER[$k]) && is_string($_SERVER[$k])) return $_SERVER[$k];
+    return '';
 }
+
+$botToken = envVal('BOT_TOKEN');
 if ($botToken === '') {
     http_response_code(500);
     echo 'BOT_TOKEN missing';
@@ -23,9 +29,7 @@ if ($botToken === '') {
 function u_shorten(string $s, int $max = 100): string {
     $s = trim(preg_replace('/\s+/u', ' ', $s) ?? $s);
     if (function_exists('mb_strlen') && function_exists('mb_substr')) {
-        if (mb_strlen($s, 'UTF-8') > $max) {
-            return mb_substr($s, 0, $max - 1, 'UTF-8') . '…';
-        }
+        if (mb_strlen($s, 'UTF-8') > $max) return mb_substr($s, 0, $max - 1, 'UTF-8') . '…';
         return $s;
     }
     return strlen($s) > $max ? substr($s, 0, $max - 3) . '...' : $s;
@@ -37,10 +41,7 @@ function formatBytes($bytes): string {
     if ($b < 1024) return number_format($b, 0) . ' B';
     $units = ['KB', 'MB', 'GB'];
     $i = -1;
-    do {
-        $b /= 1024;
-        $i++;
-    } while ($b >= 1024 && $i < count($units) - 1);
+    do { $b /= 1024; $i++; } while ($b >= 1024 && $i < count($units) - 1);
     return number_format($b, 2) . ' ' . $units[$i];
 }
 
@@ -49,9 +50,7 @@ function formatDur(int $seconds): string {
     $h = intdiv($seconds, 3600);
     $m = intdiv($seconds % 3600, 60);
     $s = $seconds % 60;
-    return $h > 0
-        ? sprintf('%d:%02d:%02d', $h, $m, $s)
-        : sprintf('%02d:%02d', $m, $s);
+    return $h > 0 ? sprintf('%d:%02d:%02d', $h, $m, $s) : sprintf('%02d:%02d', $m, $s);
 }
 
 function tgCall(string $token, string $method, array $params): array {
@@ -69,11 +68,7 @@ function tgCall(string $token, string $method, array $params): array {
 }
 
 function sendMessage(string $token, int $chatId, string $text, ?int $replyTo = null): int {
-    $p = [
-        'chat_id'                  => $chatId,
-        'text'                     => $text,
-        'disable_web_page_preview' => true,
-    ];
+    $p = ['chat_id' => $chatId, 'text' => $text, 'disable_web_page_preview' => 'true'];
     if ($replyTo) $p['reply_to_message_id'] = $replyTo;
     $r = tgCall($token, 'sendMessage', $p);
     return (int)($r['result']['message_id'] ?? 0);
@@ -81,26 +76,20 @@ function sendMessage(string $token, int $chatId, string $text, ?int $replyTo = n
 
 function editMessage(string $token, int $chatId, int $msgId, string $text): void {
     tgCall($token, 'editMessageText', [
-        'chat_id'                  => $chatId,
-        'message_id'               => $msgId,
-        'text'                     => $text,
-        'disable_web_page_preview' => true,
+        'chat_id' => $chatId, 'message_id' => $msgId,
+        'text' => $text, 'disable_web_page_preview' => 'true',
     ]);
 }
 
 function editCaption(string $token, int $chatId, int $msgId, string $caption): void {
     tgCall($token, 'editMessageCaption', [
-        'chat_id'    => $chatId,
-        'message_id' => $msgId,
-        'caption'    => $caption,
+        'chat_id' => $chatId, 'message_id' => $msgId, 'caption' => $caption,
     ]);
 }
 
 function sendVideo(string $token, int $chatId, string $url, string $caption, ?int $replyTo = null): array {
     $p = [
-        'chat_id'            => $chatId,
-        'video'              => $url,
-        'caption'            => $caption,
+        'chat_id' => $chatId, 'video' => $url, 'caption' => $caption,
         'supports_streaming' => 'true',
     ];
     if ($replyTo) $p['reply_to_message_id'] = $replyTo;
@@ -140,9 +129,7 @@ function welcomeText(): string {
 }
 
 function extractIgCode(string $url): string {
-    if (preg_match('~/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,})~i', $url, $m)) {
-        return $m[1];
-    }
+    if (preg_match('~/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,})~i', $url, $m)) return $m[1];
     return '';
 }
 
@@ -155,43 +142,21 @@ function statusText(string $platform, string $url): string {
          . "⏳ Extracting direct stream, please wait...";
 }
 
-function buildCaption(array $m): string {
+function buildCaption(array $m, bool $withChannelTag = false, string $userName = ''): string {
     $lines = [];
-
-    // Title line: 🎬 Instagram Reel • CODE  OR  🎬 <FB Title>
     $title = trim((string)($m['title'] ?? ''));
-    if ($title === '') {
-        $title = ($m['platform'] ?? 'Video') . ' Video';
-    }
+    if ($title === '') $title = ($m['platform'] ?? 'Video') . ' Video';
     $lines[] = "🎬 " . u_shorten($title, 110);
-
-    // Platform
-    if (!empty($m['platform'])) {
-        $lines[] = "📱 Platform: " . $m['platform'];
-    }
-
-    // ID
-    if (!empty($m['id'])) {
-        $lines[] = "🆔 ID: " . $m['id'];
-    }
-
-    // Duration
-    if (!empty($m['duration'])) {
-        $lines[] = "⏱️ Duration: " . $m['duration'];
-    }
-
-    // Size
-    if (!empty($m['size'])) {
-        $lines[] = "📦 Size: " . $m['size'];
-    }
-
-    // Resolution
-    if (!empty($m['resolution'])) {
-        $lines[] = "📐 Resolution: " . $m['resolution'];
-    }
-
-    // Footer
+    if (!empty($m['platform']))   $lines[] = "📱 Platform: " . $m['platform'];
+    if (!empty($m['id']))         $lines[] = "🆔 ID: " . $m['id'];
+    if (!empty($m['duration']))   $lines[] = "⏱️ Duration: " . $m['duration'];
+    if (!empty($m['size']))       $lines[] = "📦 Size: " . $m['size'];
+    if (!empty($m['resolution'])) $lines[] = "📐 Resolution: " . $m['resolution'];
     $lines[] = "👨‍💻 BOT BY : @SHAKIB2016 🔥";
+
+    if ($withChannelTag && $userName !== '') {
+        $lines[] = "👤 By: " . $userName;
+    }
 
     $out = implode("\n", $lines);
     if (function_exists('mb_strlen') && mb_strlen($out, 'UTF-8') > 1020) {
@@ -207,14 +172,7 @@ function buildCaption(array $m): string {
 $raw = file_get_contents('php://input');
 $update = json_decode((string)$raw, true);
 
-if (!is_array($update)) {
-    http_response_code(200);
-    echo 'ok';
-    exit;
-}
-
-// Ignore callback queries (no buttons now)
-if (empty($update['message']) || !is_array($update['message'])) {
+if (!is_array($update) || empty($update['message']) || !is_array($update['message'])) {
     http_response_code(200);
     echo 'ok';
     exit;
@@ -231,6 +189,16 @@ if ($chatId === 0) {
     exit;
 }
 
+// User info (for channel tag)
+$from = is_array($msg['from'] ?? null) ? $msg['from'] : [];
+$userName = '';
+if (!empty($from['username'])) {
+    $userName = '@' . $from['username'];
+} else {
+    $full = trim((string)($from['first_name'] ?? '') . ' ' . (string)($from['last_name'] ?? ''));
+    if ($full !== '') $userName = $full;
+}
+
 // Commands
 if ($text !== '' && $text[0] === '/') {
     sendMessage($botToken, $chatId, welcomeText(), $msgId);
@@ -241,12 +209,7 @@ if ($text !== '' && $text[0] === '/') {
 
 // Extract URL
 if (!preg_match('~https?://[^\s<>"\']+~i', $text, $m)) {
-    sendMessage(
-        $botToken,
-        $chatId,
-        "❌ No link found!\n\nPlease send a valid Facebook or Instagram URL.",
-        $msgId
-    );
+    sendMessage($botToken, $chatId, "❌ No link found!\n\nPlease send a valid Facebook or Instagram URL.", $msgId);
     http_response_code(200);
     echo 'ok';
     exit;
@@ -259,20 +222,13 @@ $isFb = (bool)preg_match('~(?:^|\.)(facebook\.com|fb\.watch|fb\.me)$~i', $host);
 $isIg = (bool)preg_match('~(?:^|\.)(instagram\.com|instagr\.am)$~i', $host);
 
 if (!$isFb && !$isIg) {
-    sendMessage(
-        $botToken,
-        $chatId,
-        "🚫 Unsupported Link\n\nI only support Facebook and Instagram links.",
-        $msgId
-    );
+    sendMessage($botToken, $chatId, "🚫 Unsupported Link\n\nI only support Facebook and Instagram links.", $msgId);
     http_response_code(200);
     echo 'ok';
     exit;
 }
 
 $platform = $isFb ? 'Facebook' : 'Instagram';
-
-// Status message
 $procId = sendMessage($botToken, $chatId, statusText($platform, $url), $msgId);
 
 // ---------- Base URL ----------
@@ -282,11 +238,8 @@ if (!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])) {
 } elseif (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off' && $_SERVER['HTTPS'] !== '') {
     $proto = 'https';
 }
-
 $hostHdr = (string)($_SERVER['HTTP_HOST'] ?? '');
-if ($hostHdr === '') {
-    $hostHdr = (string)(getenv('VERCEL_URL') ?: ($_ENV['VERCEL_URL'] ?? ''));
-}
+if ($hostHdr === '') $hostHdr = envVal('VERCEL_URL');
 $baseUrl = $hostHdr !== '' ? "$proto://$hostHdr" : '';
 
 if ($baseUrl === '') {
@@ -297,16 +250,11 @@ if ($baseUrl === '') {
 }
 
 // ---------- Fetch Media ----------
-$mediaUrl   = '';
-$errorMsg   = '';
-
+$mediaUrl = '';
+$errorMsg = '';
 $meta = [
-    'platform'   => $platform,
-    'title'      => '',
-    'id'         => '',
-    'duration'   => '',
-    'size'       => '',
-    'resolution' => '',
+    'platform' => $platform, 'title' => '', 'id' => '',
+    'duration' => '', 'size' => '', 'resolution' => '',
 ];
 
 if ($isFb) {
@@ -318,7 +266,6 @@ if ($isFb) {
     } else {
         $links = is_array($json['links'] ?? null) ? $json['links'] : [];
         $mediaUrl = (string)($links['best'] ?? $links['hd'] ?? $links['sd'] ?? '');
-
         if ($mediaUrl === '') {
             $errorMsg = 'No direct video link found (this video may require server-side rendering).';
         } else {
@@ -329,7 +276,6 @@ if ($isFb) {
             if ($rawTitle === '' || strcasecmp($rawTitle, 'Facebook Video') === 0) {
                 $rawTitle = 'Facebook Video' . ($dur !== '' ? ' • ' . $dur : ($fbId !== '' ? ' #' . $fbId : ''));
             }
-
             $meta['title']    = $rawTitle;
             $meta['id']       = $fbId;
             $meta['duration'] = $dur;
@@ -372,44 +318,42 @@ $res = sendVideo($botToken, $chatId, $mediaUrl, $caption, $msgId);
 
 if (!empty($res['ok'])) {
     if ($procId > 0) {
-        tgCall($botToken, 'deleteMessage', [
-            'chat_id'    => $chatId,
-            'message_id' => $procId,
-        ]);
+        tgCall($botToken, 'deleteMessage', ['chat_id' => $chatId, 'message_id' => $procId]);
     }
 
-    // Enrich caption with real Telegram metadata (size / resolution / duration)
     $sentMsgId = (int)($res['result']['message_id'] ?? 0);
     $vid       = $res['result']['video'] ?? $res['result']['document'] ?? null;
 
+    // Enrich caption with real Telegram metadata
     if ($sentMsgId > 0 && is_array($vid)) {
         $changed = false;
-
         if (!empty($vid['file_size'])) {
             $sz = formatBytes($vid['file_size']);
-            if ($sz !== '' && $sz !== $meta['size']) {
-                $meta['size'] = $sz;
-                $changed = true;
-            }
+            if ($sz !== '' && $sz !== $meta['size']) { $meta['size'] = $sz; $changed = true; }
         }
         if (!empty($vid['width']) && !empty($vid['height'])) {
-            $resStr = (int)$vid['width'] . '×' . (int)$vid['height'];
-            if ($resStr !== $meta['resolution']) {
-                $meta['resolution'] = $resStr;
-                $changed = true;
-            }
+            $r = (int)$vid['width'] . '×' . (int)$vid['height'];
+            if ($r !== $meta['resolution']) { $meta['resolution'] = $r; $changed = true; }
         }
         if (!empty($vid['duration'])) {
-            $durStr = formatDur((int)$vid['duration']);
-            if ($durStr !== '' && $durStr !== $meta['duration']) {
-                $meta['duration'] = $durStr;
-                $changed = true;
-            }
+            $d = formatDur((int)$vid['duration']);
+            if ($d !== '' && $d !== $meta['duration']) { $meta['duration'] = $d; $changed = true; }
         }
-
         if ($changed) {
             editCaption($botToken, $chatId, $sentMsgId, buildCaption($meta));
         }
+    }
+
+    // ---------- Auto-forward to channel ----------
+    $channel = trim(envVal('TARGET_CHANNEL'));
+    if ($channel !== '' && $sentMsgId > 0) {
+        $chCaption = buildCaption($meta, true, $userName);
+        tgCall($botToken, 'copyMessage', [
+            'chat_id'      => $channel,
+            'from_chat_id' => $chatId,
+            'message_id'   => $sentMsgId,
+            'caption'      => $chCaption,
+        ]);
     }
 } else {
     $reason = (string)($res['description'] ?? 'unknown');
