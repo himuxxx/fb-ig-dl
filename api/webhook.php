@@ -93,60 +93,27 @@ function editCaption(string $token, int $chatId, int $msgId, string $caption): v
 }
 
 function sendVideo(string $token, int $chatId, string $url, string $caption, ?int $replyTo = null): array {
-    // ১. প্রথমে ভিডিওটি ডাউনলোড করে সাময়িক ফাইলে সংরক্ষণ করুন
-    $tmpFile = tempnam(sys_get_temp_dir(), 'tgvid');
-    if ($tmpFile === false) {
-        return ['ok' => false, 'description' => 'Could not create temp file'];
-    }
-
-    $fp = @fopen($tmpFile, 'wb');
-    if (!$fp) {
-        @unlink($tmpFile);
-        return ['ok' => false, 'description' => 'Could not open temp file'];
-    }
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_FILE           => $fp,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_TIMEOUT        => 60,
-        CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        CURLOPT_REFERER        => 'https://www.instagram.com/',
-    ]);
-    $ok = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-    fclose($fp);
-
-    if (!$ok || $httpCode >= 400 || filesize($tmpFile) === 0) {
-        @unlink($tmpFile);
-        return ['ok' => false, 'description' => 'Failed to download video from source URL'];
-    }
-
-    // ২. এখন ডাউনলোড করা ফাইলটি Telegram-এ আপলোড করুন (multipart/form-data)
     $p = [
-        'chat_id'            => $chatId,
-        'video'              => new CURLFile($tmpFile, 'video/mp4', 'video.mp4'),
-        'caption'            => $caption,
+        'chat_id' => $chatId, 'video' => $url, 'caption' => $caption,
         'supports_streaming' => 'true',
     ];
-    if ($replyTo) {
-        $p['reply_to_message_id'] = $replyTo;
-    }
+    if ($replyTo) $p['reply_to_message_id'] = $replyTo;
+    return tgCall($token, 'sendVideo', $p);
+}
 
-    $ch = curl_init('https://api.telegram.org/bot' . $token . '/sendVideo');
+function httpGetJson(string $url, int $timeout = 20): ?array {
+    $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => $p,
-        CURLOPT_TIMEOUT        => 60,
+        CURLOPT_TIMEOUT        => $timeout,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_SSL_VERIFYPEER => true,
     ]);
     $res = curl_exec($ch);
     curl_close($ch);
-    @unlink($tmpFile); // আপলোড শেষে সাময়িক ফাইল মুছে ফেলুন
-
-    $j = json_decode((string)$res, true);
-    return is_array($j) ? $j : ['ok' => false, 'description' => 'bad json'];
+    if (!is_string($res) || trim($res) === '') return null;
+    $j = json_decode($res, true);
+    return is_array($j) ? $j : null;
 }
 
 // ==================== Text Builders ====================
