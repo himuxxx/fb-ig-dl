@@ -1,8 +1,7 @@
 <?php
 /**
- * Telegram Webhook — Facebook & Instagram Video Downloader
- * Auto-forward to channel + Clean UI
- * Env vars: BOT_TOKEN, TARGET_CHANNEL
+ * Telegram Webhook — calls Cloudflare Worker for direct media links
+ * Env: BOT_TOKEN, TARGET_CHANNEL, IG_WORKER_URL (optional)
  */
 
 error_reporting(E_ALL);
@@ -22,6 +21,12 @@ if ($botToken === '') {
     http_response_code(500);
     echo 'BOT_TOKEN missing';
     exit;
+}
+
+function workerBase(): string {
+    $env = envVal('IG_WORKER_URL');
+    if ($env !== '') return rtrim($env, '/');
+    return 'https://igs.sakibunlimitedst.workers.dev';
 }
 
 // ==================== Helpers ====================
@@ -96,7 +101,7 @@ function sendVideo(string $token, int $chatId, string $url, string $caption, ?in
     return tgCall($token, 'sendVideo', $p);
 }
 
-function httpGetJson(string $url, int $timeout = 45): ?array {
+function httpGetJson(string $url, int $timeout = 20): ?array {
     $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
@@ -108,12 +113,7 @@ function httpGetJson(string $url, int $timeout = 45): ?array {
     curl_close($ch);
     if (!is_string($res) || trim($res) === '') return null;
     $j = json_decode($res, true);
-    if (is_array($j)) return $j;
-    if (preg_match('/\{[\s\S]*\}/', $res, $m)) {
-        $j = json_decode($m[0], true);
-        if (is_array($j)) return $j;
-    }
-    return null;
+    return is_array($j) ? $j : null;
 }
 
 // ==================== Text Builders ====================
@@ -126,11 +126,6 @@ function welcomeText(): string {
          . "• Facebook Reels, Watch, Videos\n"
          . "• Instagram Reels, Posts, IGTV\n\n"
          . "⚡ Just paste the link below and hit send!";
-}
-
-function extractIgCode(string $url): string {
-    if (preg_match('~/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,})~i', $url, $m)) return $m[1];
-    return '';
 }
 
 function statusText(string $platform, string $url): string {
@@ -189,7 +184,6 @@ if ($chatId === 0) {
     exit;
 }
 
-// User info (for channel tag)
 $from = is_array($msg['from'] ?? null) ? $msg['from'] : [];
 $userName = '';
 if (!empty($from['username'])) {
@@ -231,72 +225,27 @@ if (!$isFb && !$isIg) {
 $platform = $isFb ? 'Facebook' : 'Instagram';
 $procId = sendMessage($botToken, $chatId, statusText($platform, $url), $msgId);
 
-// ---------- Base URL ----------
-$proto = 'https';
-if (!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])) {
-    $proto = strtolower((string)$_SERVER['HTTP_X_FORWARDED_PROTO']);
-} elseif (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off' && $_SERVER['HTTPS'] !== '') {
-    $proto = 'https';
-}
-$hostHdr = (string)($_SERVER['HTTP_HOST'] ?? '');
-if ($hostHdr === '') $hostHdr = envVal('VERCEL_URL');
-$baseUrl = $hostHdr !== '' ? "$proto://$hostHdr" : '';
+// ---------- Call Cloudflare Worker ----------
+$workerUrl = workerBase() . '?url=' . rawurlencode($url);
+$json = httpGetJson($workerUrl, 25);
 
-if ($baseUrl === '') {
-    editMessage($botToken, $chatId, $procId, "❌ Server Error: deployment URL unknown.");
-    http_response_code(200);
-    echo 'ok';
-    exit;
-}
-
-// ---------- Fetch Media ----------
-$mediaUrl = '';
-$errorMsg = '';
+$mediaUrl   = '';
+$errorMsg   = '';
 $meta = [
     'platform' => $platform, 'title' => '', 'id' => '',
     'duration' => '', 'size' => '', 'resolution' => '',
 ];
 
-if ($isFb) {
-    $json = httpGetJson($baseUrl . '/api/fb-vdo_dwn.php?fb=' . urlencode($url), 45);
-    if (!is_array($json)) {
-        $errorMsg = 'Downloader timed out. The video may be slow or too large.';
-    } elseif (($json['status'] ?? '') !== 'ok') {
-        $errorMsg = (string)($json['message'] ?? 'Download failed.');
-    } else {
-        $links = is_array($json['links'] ?? null) ? $json['links'] : [];
-        $mediaUrl = (string)($links['best'] ?? $links['hd'] ?? $links['sd'] ?? '');
-        if ($mediaUrl === '') {
-            $errorMsg = 'No direct video link found (this video may require server-side rendering).';
-        } else {
-            $rawTitle = trim((string)($json['title'] ?? ''));
-            $dur      = trim((string)($json['duration'] ?? ''));
-            $fbId     = trim((string)($json['id'] ?? ''));
-
-            if ($rawTitle === '' || strcasecmp($rawTitle, 'Facebook Video') === 0) {
-                $rawTitle = 'Facebook Video' . ($dur !== '' ? ' • ' . $dur : ($fbId !== '' ? ' #' . $fbId : ''));
-            }
-            $meta['title']    = $rawTitle;
-            $meta['id']       = $fbId;
-            $meta['duration'] = $dur;
-        }
-    }
+if (!is_array($json)) {
+    $errorMsg = 'Cloudflare Worker did not respond.';
+} elseif (empty($json['success']) || empty($json['url'])) {
+    $errorMsg = (string)($json['error'] ?? 'No downloadable media found.');
 } else {
-    $json = httpGetJson($baseUrl . '/api/ig-reel-down.php?reel=' . urlencode($url) . '&json=1', 45);
-    if (!is_array($json)) {
-        $errorMsg = 'Downloader timed out.';
-    } elseif (($json['status'] ?? '') !== 'ok') {
-        $errorMsg = (string)($json['error'] ?? 'Download failed.');
-    } else {
-        $mediaUrl = (string)($json['url'] ?? '');
-        if ($mediaUrl === '') {
-            $errorMsg = 'No downloadable video found for this reel.';
-        } else {
-            $code = extractIgCode($url);
-            $meta['title'] = 'Instagram Reel' . ($code !== '' ? ' • ' . $code : '');
-            $meta['id']    = $code;
-        }
-    }
+    $mediaUrl = (string)$json['url'];
+    $meta['platform'] = (string)($json['platform'] ?? $platform);
+    $meta['title']    = trim((string)($json['title'] ?? ''));
+    $meta['id']       = trim((string)($json['id'] ?? ''));
+    $meta['duration'] = trim((string)($json['duration'] ?? ''));
 }
 
 if ($mediaUrl === '') {
@@ -324,7 +273,6 @@ if (!empty($res['ok'])) {
     $sentMsgId = (int)($res['result']['message_id'] ?? 0);
     $vid       = $res['result']['video'] ?? $res['result']['document'] ?? null;
 
-    // Enrich caption with real Telegram metadata
     if ($sentMsgId > 0 && is_array($vid)) {
         $changed = false;
         if (!empty($vid['file_size'])) {
@@ -344,7 +292,7 @@ if (!empty($res['ok'])) {
         }
     }
 
-    // ---------- Auto-forward to channel ----------
+    // Auto-forward to channel
     $channel = trim(envVal('TARGET_CHANNEL'));
     if ($channel !== '' && $sentMsgId > 0) {
         $chCaption = buildCaption($meta, true, $userName);
