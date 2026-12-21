@@ -110,6 +110,207 @@ function ig_code(string $canonical): string
     return $seg[count($seg) - 1] ?? 'reel';
 }
 
+// ==================== Cloudflare Worker Support ====================
+
+function ig_worker_url(): string
+{
+    $env = getenv('IG_WORKER_URL');
+    if (is_string($env) && trim($env) !== '') {
+        return rtrim(trim($env), '/');
+    }
+    return 'https://igs.sakibunlimitedst.workers.dev';
+}
+
+function ig_unescape_url(string $u): string
+{
+    $u = strtr($u, [
+        '\\/'     => '/',
+        '\\u0026' => '&',
+        '\\u003d' => '=',
+        '\\u003f' => '?',
+        '\\u002f' => '/',
+        '\\u002F' => '/',
+        '\\u003D' => '=',
+        '\\u003F' => '?',
+        '&amp;'   => '&',
+        '\\"'     => '"',
+    ]);
+
+    if (str_contains($u, '\\u')) {
+        $decoded = preg_replace_callback('/\\\\u([0-9a-fA-F]{4})/', static function (array $m): string {
+            $code = hexdec($m[1]);
+            if (function_exists('mb_chr')) {
+                $c = mb_chr($code, 'UTF-8');
+                return is_string($c) ? $c : '';
+            }
+            $j = json_decode('"\\u' . $m[1] . '"');
+            return is_string($j) ? $j : '';
+        }, $u);
+        if (is_string($decoded)) {
+            $u = $decoded;
+        }
+    }
+
+    return $u;
+}
+
+function parse_ig_html(string $html, string $code): array
+{
+    if (trim($html) === '') {
+        return [];
+    }
+
+    $text = ig_unescape_url($html);
+    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $videoUrl = '';
+
+    // 1) JSON video_url
+    if (preg_match('/"video_url"\s*:\s*"([^"]+)"/i', $text, $m)) {
+        $videoUrl = ig_unescape_url($m[1]);
+    }
+
+    // 2) <video src="...">
+    if ($videoUrl === '' && preg_match('/<video[^>]+src=["\']([^"\']+)["\']/i', $text, $m)) {
+        $videoUrl = ig_unescape_url($m[1]);
+    }
+
+    // 3) <source src="...">
+    if ($videoUrl === '' && preg_match('/<source[^>]+src=["\']([^"\']+)["\']/i', $text, $m)) {
+        $videoUrl = ig_unescape_url($m[1]);
+    }
+
+    // 4) playable_url
+    if ($videoUrl === '' && preg_match('/"playable_url(?:_hd)?"\s*:\s*"([^"]+)"/i', $text, $m)) {
+        $videoUrl = ig_unescape_url($m[1]);
+    }
+
+    // 5) direct mp4 fallback (scontent / fbcdn / cdninstagram)
+    if ($videoUrl === '' && preg_match('#https://[^"\'\\\\\s<>]+\.mp4[^"\'\\\\\s<>]*#i', $text, $m)) {
+        $videoUrl = ig_unescape_url($m[0]);
+    }
+
+    // 6) SnapSave rapidcdn JWT fallback if present
+    if ($videoUrl === '') {
+        $rapid = first_video_link($html);
+        if (!empty($rapid['url'])) {
+            return $rapid;
+        }
+        return [];
+    }
+
+    $filename = '';
+    if (preg_match('/"filename"\s*:\s*"([^"]+)"/i', $text, $m)) {
+        $filename = ig_unescape_url($m[1]);
+    }
+
+    if ($filename === '') {
+        $filename = 'instagram_' . $code . '.mp4';
+    }
+
+    return [
+        'url'      => $videoUrl,
+        'filename' => $filename,
+    ];
+}
+
+function parse_worker_response(string $body, string $code): array
+{
+    $body = trim($body);
+    if ($body === '') {
+        return [];
+    }
+
+    $json = json_decode($body, true);
+    if (is_array($json)) {
+        // Direct URL fields
+        foreach (['video_url', 'url', 'download_url', 'd_url', 'playable_url', 'video'] as $k) {
+            if (!empty($json[$k]) && is_string($json[$k]) && preg_match('~^https?://~i', $json[$k])) {
+                return [
+                    'url'      => ig_unescape_url($json[$k]),
+                    'filename' => is_string($json['filename'] ?? null) && $json['filename'] !== ''
+                        ? (string)$json['filename']
+                        : 'instagram_' . $code . '.mp4',
+                ];
+            }
+        }
+
+        // Nested objects
+        foreach (['data', 'media', 'result', 'links'] as $k) {
+            if (!empty($json[$k]) && is_array($json[$k])) {
+                $sub = parse_worker_response((string)json_encode($json[$k]), $code);
+                if (!empty($sub['url'])) {
+                    return $sub;
+                }
+            }
+        }
+
+        // HTML inside JSON
+        foreach (['contents', 'html', 'content', 'body'] as $k) {
+            if (!empty($json[$k]) && is_string($json[$k])) {
+                $parsed = parse_ig_html($json[$k], $code);
+                if (!empty($parsed['url'])) {
+                    return $parsed;
+                }
+            }
+        }
+
+        return [];
+    }
+
+    // Raw HTML response
+    return parse_ig_html($body, $code);
+}
+
+function resolve_via_worker(string $canonical, string $code): array
+{
+    $base = ig_worker_url();
+    if ($base === '') {
+        return [];
+    }
+
+    $embed = 'https://www.instagram.com/p/' . $code . '/embed/captioned/';
+
+    $candidates = [
+        $base . '?url=' . rawurlencode($canonical),
+        $base . '?reel=' . rawurlencode($canonical),
+        $base . '?url=' . rawurlencode($embed),
+        $base . '/' . rawurlencode($code),
+    ];
+
+    foreach ($candidates as $u) {
+        $ch = curl_init($u);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS      => 5,
+            CURLOPT_TIMEOUT        => 25,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_USERAGENT      => USER_AGENT,
+            CURLOPT_HTTPHEADER     => ['Accept: */*', 'Accept-Language: en-US,en;q=0.9'],
+        ]);
+        $res    = curl_exec($ch);
+        $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+
+        if (!is_string($res) || trim($res) === '' || $status >= 400) {
+            continue;
+        }
+
+        $media = parse_worker_response($res, $code);
+        if (!empty($media['url'])) {
+            if (empty($media['filename'])) {
+                $media['filename'] = 'instagram_' . $code . '.mp4';
+            }
+            return $media;
+        }
+    }
+
+    return [];
+}
+
+// ==================== SnapSave Fallback ====================
+
 function curl_handle(string $url, array $headers = [], string $cookie = ''): CurlHandle
 {
     $ch = curl_init($url);
@@ -385,7 +586,16 @@ function poll_task(string $token, string $cookie): array
 function resolve(string $url): array
 {
     $canonical = ig_canonical($url);
-    $cookie    = upstream_cookie();
+    $code      = ig_code($canonical);
+
+    // 1) Cloudflare Worker first (bypasses IP block)
+    $workerMedia = resolve_via_worker($canonical, $code);
+    if ($workerMedia !== [] && ($workerMedia['url'] ?? '') !== '') {
+        return $workerMedia;
+    }
+
+    // 2) SnapSave fallback
+    $cookie = upstream_cookie();
 
     $ch = curl_handle(SNAPSAVE_ACTION, ['X-Requested-With: XMLHttpRequest'], $cookie);
     curl_setopt($ch, CURLOPT_POST, true);
@@ -441,7 +651,7 @@ function resolve(string $url): array
     }
 
     if ($media['filename'] === '') {
-        $media['filename'] = 'instagram_' . ig_code($canonical) . '.mp4';
+        $media['filename'] = 'instagram_' . $code . '.mp4';
     }
 
     return $media;
@@ -504,7 +714,6 @@ function open_upstream(string $url, string $range): array
     return [$stream, $status, $length, $span];
 }
 
-// ===== MODIFIED: stop() — supports JSON mode =====
 function stop(ReelError $error): never
 {
     if (!empty($_GET['json'])) {
@@ -533,7 +742,6 @@ function stop(ReelError $error): never
     echo $error->getMessage();
     exit;
 }
-// ===== END MODIFIED =====
 
 function guard(): void
 {
@@ -634,7 +842,6 @@ try {
     stop(new ReelError('resolve failed', 500));
 }
 
-// ===== MODIFIED: JSON mode before deliver() =====
 if (!empty($_GET['json'])) {
     if (!headers_sent()) {
         http_response_code(200);
@@ -647,6 +854,5 @@ if (!empty($_GET['json'])) {
     ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     exit;
 }
-// ===== END MODIFIED =====
 
 deliver($media['url'], $media['filename']);
